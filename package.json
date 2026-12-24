@@ -12,12 +12,12 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "hono": "^4"
+    "hono": "^4.13.28"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.7.8",
-    "@cloudflare/workers-types": "^4",
-    "vitest": "^3.0.9",
-    "wrangler": "^3"
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.177.0"
   }
 }
