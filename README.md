@@ -1,6 +1,6 @@
 # Free Uptime Monitor for Cloudflare Workers
 
-A free, open-source uptime monitoring tool that runs entirely on **Cloudflare Workers**. It auto-discovers all domains on your Cloudflare account and monitors them, with alerts via Telegram and email.
+A free, open-source **UptimeRobot and Better Stack alternative** that runs entirely on **Cloudflare Workers**. It auto-discovers all domains on your Cloudflare account and monitors them, with alerts via Telegram and email.
 
 **Zero cost** — runs within Cloudflare's free tier (supports up to ~200 monitors).
 
