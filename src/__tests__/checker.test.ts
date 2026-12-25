@@ -247,6 +247,76 @@ describe('uptime token scoping', () => {
     expect(second).toBeDefined();
     expect(second!.token).toBe('super-secret-token');
   });
+
+  it('does NOT send the token across an HTTPS to HTTP downgrade on the same host', async () => {
+    await insertMonitor(env.DB, 'https://origin.test/health', 'Origin');
+
+    const calls: Array<{ url: string; token: string | null }> = [];
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : (input as Request).url ?? String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, token: headers.get('X-Uptime-Token') });
+
+      if (url === 'https://origin.test/health') {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: 'http://origin.test/plain' } })
+        );
+      }
+      return Promise.resolve(new Response('OK', { status: 200 }));
+    });
+
+    await runChecks(tokenEnv);
+
+    const downgraded = calls.find((c) => c.url === 'http://origin.test/plain');
+    expect(downgraded).toBeDefined();
+    expect(downgraded!.token).toBeNull();
+  });
+
+  it('does NOT re-attach the token if an off-origin redirect bounces back to the original host', async () => {
+    await insertMonitor(env.DB, 'https://origin.test/health', 'Origin');
+
+    const calls: Array<{ url: string; token: string | null }> = [];
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : (input as Request).url ?? String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({ url, token: headers.get('X-Uptime-Token') });
+
+      if (url === 'https://origin.test/health') {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: 'https://evil.test/bounce' } })
+        );
+      }
+      if (url === 'https://evil.test/bounce') {
+        return Promise.resolve(
+          new Response(null, { status: 302, headers: { location: 'https://origin.test/steal' } })
+        );
+      }
+      return Promise.resolve(new Response('OK', { status: 200 }));
+    });
+
+    await runChecks(tokenEnv);
+
+    const bouncedBack = calls.find((c) => c.url === 'https://origin.test/steal');
+    expect(bouncedBack).toBeDefined();
+    expect(bouncedBack!.token).toBeNull();
+  });
+
+  it('does not follow Location on non-redirect 3xx responses like 304 Not Modified', async () => {
+    await insertMonitor(env.DB, 'https://notmod.test/health', 'NotMod');
+
+    const seen: string[] = [];
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : (input as Request).url ?? String(input);
+      seen.push(url);
+      return Promise.resolve(
+        new Response(null, { status: 304, headers: { location: 'https://other.test/ignored' } })
+      );
+    });
+
+    await runChecks(testEnv);
+
+    expect(seen).toEqual(['https://notmod.test/health']);
+  });
 });
 
 describe('response bodies are bounded', () => {

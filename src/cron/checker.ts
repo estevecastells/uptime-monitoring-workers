@@ -1,4 +1,4 @@
-import { parseHttpUrl } from '../utils';
+import { validateHttpUrl, type UrlValidationResult } from '../utils';
 import type { Env, Monitor, CheckOutcome } from '../types';
 import {
   getActiveMonitors,
@@ -12,10 +12,9 @@ import { sendTelegramAlert } from '../notifications/telegram';
 import { sendEmailAlert } from '../notifications/email';
 
 const BATCH_SIZE = 10;
-const MAX_RETRIES = 3;
 const RETRY_DELAYS_MS = [300, 800] as const;
 
-type CheckOutcome = 'up' | 'down' | 'unknown';
+type FetchOutcome = 'up' | 'down' | 'unknown';
 
 async function runInBatches(env: Env, monitors: Monitor[]): Promise<void> {
   for (let i = 0; i < monitors.length; i += BATCH_SIZE) {
@@ -78,6 +77,24 @@ async function drainBody(resp: Response, signal: AbortSignal): Promise<void> {
   }
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function describeUrlRejection(
+  context: 'Monitor URL' | 'Redirect',
+  res: Extract<UrlValidationResult, { ok: false }>
+): string {
+  switch (res.reason) {
+    case 'scheme':
+      return `${context} has unsupported scheme: ${res.protocol}`;
+    case 'credentials':
+      return `${context} contains embedded credentials`;
+    case 'host':
+      return `${context} targets disallowed host: ${res.hostname}`;
+    default:
+      return `${context} is not a valid URL`;
+  }
+}
+
 /**
  * Follow redirects by hand so the uptime token is never replayed off-origin.
  *
@@ -85,19 +102,26 @@ async function drainBody(resp: Response, signal: AbortSignal): Promise<void> {
  * the Location points at, so a monitored site redirecting to a third party
  * would hand `X-Uptime-Token` straight to it — and a monitored origin is not
  * necessarily one we control. Following manually lets us re-attach the token
- * only while we are still talking to the host the check started on.
+ * only while every hop stays on the exact original origin (scheme + host +
+ * port), preventing both HTTPS->HTTP downgrades and off-origin bounce-backs.
  */
 async function fetchFollowingRedirects(
   url: string,
   uptimeToken: string | undefined,
   signal: AbortSignal
 ): Promise<Response> {
-  const originalHost = new URL(url).host;
+  const initial = validateHttpUrl(url);
+  if (!initial.ok) {
+    throw new Error(describeUrlRejection('Monitor URL', initial));
+  }
+
+  const originalOrigin = initial.url.origin;
   let current = url;
+  let sameOriginChain = true;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const headers: Record<string, string> = { 'User-Agent': 'UptimeBot/1.0' };
-    if (uptimeToken && new URL(current).host === originalHost) {
+    if (uptimeToken && sameOriginChain) {
       headers['X-Uptime-Token'] = uptimeToken;
     }
 
@@ -109,18 +133,22 @@ async function fetchFollowingRedirects(
       cf: { cacheTtlByStatus: { '100-599': -1 } },
     });
 
-    const isRedirect = resp.status >= 300 && resp.status < 400;
+    const isRedirect = REDIRECT_STATUSES.has(resp.status);
     const location = isRedirect ? resp.headers.get('location') : null;
     if (!location) return resp;
 
     // Drain before moving on so the connection is not left hanging.
     await drainBody(resp, signal);
 
-    // A Location header is remote input. Resolve it, then require http(s):
-    // a redirect to another scheme is not something we should be following.
-    const next = parseHttpUrl(new URL(location, current).toString());
-    if (!next) throw new Error(`Redirect to unsupported scheme: ${location}`);
-    current = next.toString();
+    // A Location header is remote input. Resolve and validate it without
+    // echoing raw credentials or arbitrary header text into error messages.
+    const next = validateHttpUrl(location, current);
+    if (!next.ok) {
+      throw new Error(describeUrlRejection('Redirect', next));
+    }
+
+    sameOriginChain = sameOriginChain && next.url.origin === originalOrigin;
+    current = next.url.toString();
   }
 
   throw new Error(`Too many redirects (>${MAX_REDIRECTS})`);
@@ -129,7 +157,7 @@ async function fetchFollowingRedirects(
 async function attemptFetch(
   url: string,
   uptimeToken?: string
-): Promise<{ statusCode: number | null; responseMs: number; outcome: CheckOutcome; error: string | null }> {
+): Promise<{ statusCode: number | null; responseMs: number; outcome: FetchOutcome; error: string | null }> {
   const start = Date.now();
   // One deadline for the whole attempt: headers, redirects and the body.
   const controller = new AbortController();
@@ -151,7 +179,7 @@ async function attemptFetch(
     const message = e instanceof Error ? e.message : 'Network error';
     // Aborted requests (timeouts) are definitive failures; other network
     // errors may be transient and ambiguous on the first attempt.
-    const outcome: CheckOutcome = 'down';
+    const outcome: FetchOutcome = 'down';
     return { statusCode: null, responseMs, outcome, error: message };
   }
 }
