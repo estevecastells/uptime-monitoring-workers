@@ -66,6 +66,42 @@ describe('parseHttpUrl', () => {
   it('rejects malformed input', () => {
     expect(parseHttpUrl('not-a-url')).toBeNull();
   });
+
+  it('rejects loopback, private, link-local, and metadata hosts to prevent SSRF', () => {
+    const blocked = [
+      'http://localhost/',
+      'http://localhost./',
+      'http://sub.localhost:8080/health',
+      'http://127.0.0.1/',
+      'http://127.1/',
+      'http://2130706433/',
+      'http://0x7f000001/',
+      'http://0.0.0.0/',
+      'http://10.0.0.1/',
+      'http://172.16.0.1/',
+      'http://192.168.1.1/',
+      'http://100.64.0.1/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://[::1]/',
+      'http://[::]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://[::ffff:169.254.169.254]/',
+      'http://[fc00::1]/',
+      'http://[fe80::1]/',
+      'http://[64:ff9b::169.254.169.254]/',
+      'http://[2002:7f00:1::]/',
+    ];
+    for (const url of blocked) {
+      expect(parseHttpUrl(url), `expected ${url} to be blocked`).toBeNull();
+    }
+  });
+
+  it('still accepts public IP literals and normal domain names', () => {
+    expect(parseHttpUrl('https://1.1.1.1/')).not.toBeNull();
+    expect(parseHttpUrl('https://93.184.216.34/')).not.toBeNull();
+    expect(parseHttpUrl('https://[2606:4700:4700::1111]/')).not.toBeNull();
+  });
 });
 
 describe('safeHref', () => {
@@ -142,6 +178,23 @@ describe('URL scheme validation on the API', () => {
       body: JSON.stringify({ url: 'https://fine.test' }),
     });
     expect(resp.status).toBe(201);
+  });
+
+  it('rejects private and cloud-metadata URLs on create and update', async () => {
+    const createResp = await authedFetch('/api/monitors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'http://169.254.169.254/latest/meta-data/' }),
+    });
+    expect(createResp.status).toBe(400);
+
+    const id = await insertMonitor(env.DB, 'https://ok-ssrf.test', 'OK');
+    const updateResp = await authedFetch(`/api/monitors/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'http://127.0.0.1:8787/api/cf-accounts' }),
+    });
+    expect(updateResp.status).toBe(400);
   });
 });
 
@@ -306,6 +359,86 @@ describe('redirect handling in the checker', () => {
       .bind(id).first<{ current_status: number; last_error: string }>();
     expect(row!.current_status).toBe(0);
     expect(row!.last_error).toContain('unsupported scheme');
+  });
+
+  it('refuses to follow a redirect to a cloud metadata or loopback IP', async () => {
+    const id = await insertMonitor(env.DB, 'https://ssrf-redir.test/', 'SSRF Redir');
+
+    const originalFetch = globalThis.fetch;
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : (input as Request).url ?? String(input);
+      seen.push(url);
+      if (url === 'https://ssrf-redir.test/') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        });
+      }
+      return new Response('OK', { status: 200 });
+    }) as typeof fetch;
+
+    const { runChecks } = await import('../cron/checker');
+    await runChecks(testEnv);
+    globalThis.fetch = originalFetch;
+
+    expect(seen.some((u) => u.includes('169.254.169.254'))).toBe(false);
+
+    const row = await env.DB.prepare('SELECT current_status, last_error FROM monitors WHERE id = ?')
+      .bind(id).first<{ current_status: number; last_error: string }>();
+    expect(row!.current_status).toBe(0);
+    expect(row!.last_error).toContain('disallowed host');
+  });
+
+  it('refuses a redirect containing embedded credentials without leaking them into last_error', async () => {
+    const id = await insertMonitor(env.DB, 'https://cred-redir.test/', 'Cred Redir');
+
+    const originalFetch = globalThis.fetch;
+    const seen: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : (input as Request).url ?? String(input);
+      seen.push(url);
+      if (url === 'https://cred-redir.test/') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://admin:hunter2secret@other.test/private' },
+        });
+      }
+      return new Response('OK', { status: 200 });
+    }) as typeof fetch;
+
+    const { runChecks } = await import('../cron/checker');
+    await runChecks(testEnv);
+    globalThis.fetch = originalFetch;
+
+    expect(seen.some((u) => u.includes('other.test'))).toBe(false);
+
+    const row = await env.DB.prepare('SELECT current_status, last_error FROM monitors WHERE id = ?')
+      .bind(id).first<{ current_status: number; last_error: string }>();
+    expect(row!.current_status).toBe(0);
+    expect(row!.last_error).not.toContain('hunter2secret');
+    expect(row!.last_error).not.toContain('admin');
+  });
+
+  it('refuses to fetch a legacy DB row with a disallowed initial URL', async () => {
+    const id = await insertMonitor(env.DB, 'http://127.0.0.1:8787/internal', 'Legacy Internal');
+
+    const originalFetch = globalThis.fetch;
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response('OK', { status: 200 });
+    }) as typeof fetch;
+
+    const { runChecks } = await import('../cron/checker');
+    await runChecks(testEnv);
+    globalThis.fetch = originalFetch;
+
+    expect(called).toBe(false);
+    const row = await env.DB.prepare('SELECT current_status, last_error FROM monitors WHERE id = ?')
+      .bind(id).first<{ current_status: number; last_error: string }>();
+    expect(row!.current_status).toBe(0);
+    expect(row!.last_error).toContain('disallowed host');
   });
 });
 
